@@ -9,6 +9,7 @@ import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
+import io.floci.aws.core.common.ScalingAdjustments;
 import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.common.XmlBuilder;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
@@ -2332,31 +2333,161 @@ public class AutoScalingService implements PassedRoleLookup {
 
     // ── Scaling policies ───────────────────────────────────────────────────────
 
+    private static final String SIMPLE_SCALING = "SimpleScaling";
+    private static final List<String> ADJUSTMENT_TYPES = List.of(ScalingAdjustments.PERCENT_CHANGE_IN_CAPACITY,
+            ScalingAdjustments.CHANGE_IN_CAPACITY, ScalingAdjustments.EXACT_CAPACITY);
+
     public ScalingPolicy putScalingPolicy(String region, String asgName, String policyName,
                                            String policyType, String adjustmentType,
-                                           int scalingAdjustment, int cooldown,
+                                           Integer scalingAdjustment, Integer cooldown,
                                            Integer estimatedInstanceWarmup,
                                            ScalingPolicy.TargetTrackingConfiguration targetTrackingConfiguration) {
+        return putScalingPolicy(region, asgName, policyName, policyType, adjustmentType, scalingAdjustment, cooldown,
+                estimatedInstanceWarmup, targetTrackingConfiguration, ScalingPolicy.Steps.NONE);
+    }
+
+    public ScalingPolicy putScalingPolicy(String region, String asgName, String policyName,
+                                           String policyType, String adjustmentType,
+                                           Integer scalingAdjustment, Integer cooldown,
+                                           Integer estimatedInstanceWarmup,
+                                           ScalingPolicy.TargetTrackingConfiguration targetTrackingConfiguration,
+                                           ScalingPolicy.Steps steps) {
         requireGroup(region, asgName);
+        requireKnownAdjustmentType(adjustmentType);
+        for (int index = 0; index < steps.adjustments().size(); index++) {
+            if (steps.adjustments().get(index).scalingAdjustment() == null) {
+                throw SmithyValidationErrors.validationError(SmithyValidationErrors.notNull(
+                        "stepAdjustments." + (index + 1) + ".member.scalingAdjustment"));
+            }
+        }
         String key = policyKey(region, asgName, policyName);
         synchronized (groupItemsLock) {
-            ScalingPolicy policy = policies.computeIfAbsent(key, k -> {
-                ScalingPolicy created = new ScalingPolicy();
-                created.setPolicyArn(groupItemArn(region, "scalingPolicy", asgName, "policyName", policyName));
-                return created;
-            });
+            // A policy is replaced whole, so an execution that has read the earlier one sees none of the new settings.
+            ScalingPolicy earlier = policies.get(key);
+            ScalingPolicy policy = new ScalingPolicy();
+            policy.setPolicyArn(earlier != null ? earlier.getPolicyArn()
+                    : groupItemArn(region, "scalingPolicy", asgName, "policyName", policyName));
             policy.setPolicyName(policyName);
             policy.setAutoScalingGroupName(asgName);
-            policy.setPolicyType(policyType != null ? policyType : "SimpleScaling");
+            policy.setPolicyType(policyType != null ? policyType : SIMPLE_SCALING);
             policy.setAdjustmentType(adjustmentType);
             policy.setScalingAdjustment(scalingAdjustment);
             policy.setCooldown(cooldown);
             policy.setEstimatedInstanceWarmup(estimatedInstanceWarmup);
             policy.setTargetTrackingConfiguration(targetTrackingConfiguration);
+            policy.setStepAdjustments(new ArrayList<>(steps.adjustments()));
+            policy.setMinAdjustmentMagnitude(steps.minAdjustmentMagnitude());
+            policy.setMetricAggregationType(steps.metricAggregationType());
+            policy.setEnabled(!Boolean.FALSE.equals(steps.enabled()));
             policy.setRegion(region);
             policies.put(key, policy);
             return policy;
         }
+    }
+
+    /**
+     * Applies the adjustment of the policy {@code policyNameOrArn} names to its group's desired capacity, within the
+     * group's sizes. {@code metricValue} and {@code breachThreshold} choose the step of a step policy.
+     */
+    public void executePolicy(String region, String asgName, String policyNameOrArn, boolean honorCooldown,
+                              Double metricValue, Double breachThreshold) {
+        if (asgName == null && !AwsArnUtils.isArn(policyNameOrArn)) {
+            throw new AwsException("ValidationError",
+                    "The AutoScaling Group name is required when specifying a policy by its name", 400);
+        }
+        if (asgName != null) {
+            requireNamedGroup(region, asgName);
+        }
+        String groupName = requirePolicy(region, asgName, policyNameOrArn).getAutoScalingGroupName();
+        String key = asgKey(region, groupName);
+        synchronized (lockFor(key)) {
+            AutoScalingGroup asg = requireNamedGroup(region, groupName);
+            refuseForEksGroup(asg);
+            ScalingPolicy policy = requirePolicy(region, groupName, policyNameOrArn);
+            if (Boolean.FALSE.equals(policy.getEnabled())) {
+                throw new AwsException("ValidationError", "Cannot execute a disabled policy. Enable the "
+                        + policyNameOrArn + " policy and try again", 400);
+            }
+            requireKnownAdjustmentType(policy.getAdjustmentType());
+            int current = asg.getDesiredCapacity();
+            int adjusted = ScalingAdjustments.apply(policy.getAdjustmentType(),
+                    policyAdjustment(policy, metricValue, breachThreshold), policy.getMinAdjustmentMagnitude(), current);
+            Instant now = Instant.now();
+            if (honorCooldown && SIMPLE_SCALING.equals(policy.getPolicyType()) && inCooldown(asg, policy, now)) {
+                throw new AwsException("ScalingActivityInProgress",
+                        "Scaling activity is in progress and blocks the execution of this policy", 400);
+            }
+            int capacity = Math.max(asg.getMinSize(), Math.min(asg.getMaxSize(), adjusted));
+            if (capacity == current) {
+                return;
+            }
+            asg.setDesiredCapacity(capacity);
+            asg.setCooldownStartedAt(now);
+            groups.put(key, asg);
+            recordActivity(region, groupName, "Setting desired capacity to " + capacity + ".",
+                    "At " + now + " a user request executed policy " + policy.getPolicyName()
+                            + " changing the desired capacity from " + current + " to " + capacity + ".", "Successful");
+        }
+    }
+
+    private static void requireKnownAdjustmentType(String adjustmentType) {
+        if (adjustmentType != null && !ADJUSTMENT_TYPES.contains(adjustmentType)) {
+            throw new AwsException("ValidationError",
+                    "Valid adjustment types are: [" + String.join(", ", ADJUSTMENT_TYPES) + "].", 400);
+        }
+    }
+
+    private ScalingPolicy requirePolicy(String region, String asgName, String policyNameOrArn) {
+        return policies.values().stream()
+                .filter(policy -> region.equals(policy.getRegion()))
+                .filter(policy -> asgName == null || asgName.equals(policy.getAutoScalingGroupName()))
+                .filter(policy -> policyNameOrArn.equals(policy.getPolicyArn())
+                        || asgName != null && policyNameOrArn.equals(policy.getPolicyName()))
+                .findFirst()
+                .orElseThrow(() -> new AwsException("ValidationError",
+                        "Policy " + policyNameOrArn + " not found", 400));
+    }
+
+    /** What the policy scales by: the adjustment of a simple policy, or of the step of a step policy that matches. */
+    private static int policyAdjustment(ScalingPolicy policy, Double metricValue, Double breachThreshold) {
+        String type = policy.getPolicyType();
+        boolean steps = "StepScaling".equals(type);
+        if (!steps && !SIMPLE_SCALING.equals(type)) {
+            throw new AwsException("ValidationError", "ExecutePolicy is not allowed for policy type " + type, 400);
+        }
+        if (steps && (metricValue == null || breachThreshold == null)) {
+            throw new AwsException("ValidationError", (metricValue == null ? "Metric value" : "Breach threshold")
+                    + " must be specified for policy type " + type, 400);
+        }
+        if (!steps && (metricValue != null || breachThreshold != null)) {
+            throw new AwsException("ValidationError", (metricValue != null ? "MetricValue" : "BreachThreshold")
+                    + " is not supported for scaling policies of type " + type + ".", 400);
+        }
+        Integer adjustment = policy.getScalingAdjustment();
+        if (steps) {
+            double delta = metricValue - breachThreshold;
+            // At the threshold itself, a policy whose steps all end there or below it is one that scales in.
+            boolean below = delta < 0 || delta == 0 && policy.getStepAdjustments().stream().allMatch(step ->
+                    step.metricIntervalUpperBound() != null && step.metricIntervalUpperBound() <= 0);
+            adjustment = ScalingAdjustments.matchingStep(policy.getStepAdjustments(),
+                    ScalingPolicy.StepAdjustment::metricIntervalLowerBound,
+                    ScalingPolicy.StepAdjustment::metricIntervalUpperBound, delta, below)
+                    .orElseThrow(() -> new AwsException("ValidationError", "No StepAdjustment of the policy matches "
+                            + "the metric value " + metricValue + " for the breach threshold " + breachThreshold + ".",
+                            400))
+                    .scalingAdjustment();
+        }
+        if (adjustment == null || policy.getAdjustmentType() == null) {
+            throw new AwsException("ValidationError", "The scaling policy has no "
+                    + (adjustment == null ? "ScalingAdjustment" : "AdjustmentType") + " to execute.", 400);
+        }
+        return adjustment;
+    }
+
+    private static boolean inCooldown(AutoScalingGroup asg, ScalingPolicy policy, Instant now) {
+        int cooldown = policy.getCooldown() != null ? policy.getCooldown() : asg.getDefaultCooldown();
+        Instant started = asg.getCooldownStartedAt();
+        return started != null && now.isBefore(started.plusSeconds(cooldown));
     }
 
     /**
