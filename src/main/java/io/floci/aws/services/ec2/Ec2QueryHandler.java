@@ -9,6 +9,7 @@ import io.floci.aws.core.common.AwsPartitions;
 import io.floci.aws.core.common.AwsRegionFacts;
 import io.floci.aws.core.common.Ec2ErrorResponses;
 import io.floci.aws.core.common.PaginatedResult;
+import io.floci.aws.core.common.PlannedResources;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.SshPublicKeys;
 import io.floci.aws.core.common.XmlBuilder;
@@ -1161,30 +1162,22 @@ public class Ec2QueryHandler {
         if (shutdownBehavior == null && launchTemplateData != null) {
             shutdownBehavior = launchTemplateData.getInstanceInitiatedShutdownBehavior();
         }
+        // The request's EbsOptimized wins over a launch template's. CloudFormation, Auto Scaling and Fleet launches
+        // pass none, and read false.
         Reservation res = service.runInstances(region, imageId, instanceType, minCount, maxCount,
                 keyName, sgIds, subnetId, clientToken, instanceTags, userData, iamInstanceProfileArn,
                 associatePublicIp, networkInterfaceId, networkInterfaceDeviceIndex,
                 p.getFirst("Placement.AvailabilityZone"), metadataOptions,
                 creditSpecificationCpuCredits, userDataEncoded, dryRun(p),
                 p.getFirst("Placement.HostId"), p.getFirst("Placement.Tenancy"), blockDeviceMappings,
-                "spot".equals(marketType), privateIpAddress, capacitySpecification, shutdownBehavior);
+                "spot".equals(marketType), privateIpAddress, capacitySpecification, shutdownBehavior,
+                Ec2LaunchTemplateInputs.ebsOptimized(p, taken));
 
         // Apply an explicit NetworkInterface.1.DeleteOnTermination to the launched instance.
         if (explicitDeleteOnTermination != null) {
             for (Instance inst : res.getInstances()) {
                 service.setNetworkInterfaceDeleteOnTermination(region, inst.getInstanceId(),
                         explicitDeleteOnTermination);
-            }
-        }
-
-        // The request's EbsOptimized wins over a launch template's. Applied after the launch, on this
-        // API path only: CloudFormation, Auto Scaling and Fleet launches still read false. Passing it
-        // into Ec2Service.runInstances would cover all of them.
-        Boolean ebsOptimized = Ec2LaunchTemplateInputs.ebsOptimized(p, taken);
-        if (ebsOptimized != null) {
-            for (Instance inst : res.getInstances()) {
-                service.modifyInstanceAttribute(region, inst.getInstanceId(), "ebsOptimized", ebsOptimized.toString());
-                inst.setEbsOptimized(ebsOptimized);
             }
         }
 
@@ -1331,6 +1324,9 @@ public class Ec2QueryHandler {
             Ec2Service.validateMetadataOptions(launch.metadataOptions());
             Ec2Service.requireValidLaunchDevices(launch.blockDeviceMappings());
         }
+        if (PlannedResources.capturing()) {
+            tellFleetLaunches(region, launches, targetCapacity, capacityType, p.getFirst("ClientToken"));
+        }
         checkDryRun(p);
 
         List<FleetLaunchResult> results = new ArrayList<>(targetCapacity);
@@ -1338,25 +1334,8 @@ public class Ec2QueryHandler {
         try {
             for (int i = 0; i < targetCapacity; i++) {
                 FleetLaunch launch = Ec2LaunchTemplateInputs.fleetLaunchAt(launches, i);
-                Reservation reservation = service.runInstances(
-                        region,
-                        launch.imageId(),
-                        launch.instanceType(),
-                        1,
-                        1,
-                        launch.keyName(),
-                        launch.securityGroupIds(),
-                        launch.subnetId(),
-                        p.getFirst("ClientToken"),
-                        launch.instanceTags(),
-                        launch.userData(),
-                        launch.iamInstanceProfileArn(),
-                        launch.associatePublicIpAddress(),
-                        null,
-                        0,
-                        launch.availabilityZone(), launch.metadataOptions(), null, launch.encodedUserData(), false,
-                        null, null, launch.blockDeviceMappings(), "spot".equals(capacityType), null,
-                        launch.capacityReservationSpecification());
+                Reservation reservation = runFleetLaunch(region, launch, capacityType, p.getFirst("ClientToken"),
+                        false);
                 Instance instance = reservation.getInstances().get(0);
                 launched.add(reservation);
                 results.add(new FleetLaunchResult(instance, launch));
@@ -1443,6 +1422,41 @@ public class Ec2QueryHandler {
         return xmlResponse(xml.build());
     }
 
+    /**
+     * Launches one instance of a fleet's launch, as a dry run where {@code dryRun}: not EBS-optimized, which a fleet's
+     * launch never is.
+     */
+    private Reservation runFleetLaunch(String region, FleetLaunch launch, String capacityType, String clientToken,
+                                       boolean dryRun) {
+        return service.runInstances(region, launch.imageId(), launch.instanceType(), 1, 1, launch.keyName(),
+                launch.securityGroupIds(), launch.subnetId(), clientToken, launch.instanceTags(), launch.userData(),
+                launch.iamInstanceProfileArn(), launch.associatePublicIpAddress(), null, 0,
+                launch.availabilityZone(), launch.metadataOptions(), null, launch.encodedUserData(), dryRun, null,
+                null, launch.blockDeviceMappings(), "spot".equals(capacityType), null,
+                launch.capacityReservationSpecification());
+    }
+
+    /**
+     * Tells the authorization CreateFleet is served for as a dry run each launch it makes from a launch template
+     * ({@link PlannedResources#launch}): the config naming the template, what the launch takes from it
+     * ({@link Ec2LaunchTemplateInputs#fleetTaken}), and, for each launch its target capacity reaches in turn
+     * ({@link Ec2LaunchTemplateInputs#fleetLaunchAt}), what the launch's own dry run says it makes and uses
+     * ({@link Ec2Service#runInstances}). Past one round the launches only repeat, so one round says what they make.
+     * The volumes of the devices its override maps are the fleet's own: the override's mappings define them.
+     */
+    private void tellFleetLaunches(String region, List<FleetLaunch> launches, int targetCapacity,
+                                   String capacityType, String clientToken) {
+        int reached = Math.min(targetCapacity, launches.size());
+        for (int i = 0; i < launches.size(); i++) {
+            FleetLaunch launch = launches.get(i);
+            PlannedResources.launch(launch.config(), launch.taken(), made -> made instanceof Volume volume
+                    && volume.getAttachments().stream().anyMatch(attachment -> launch.definedMappings().stream()
+                            .anyMatch(mapping -> Ec2Service.isSameDevice(mapping.getDeviceName(),
+                                    attachment.getDevice()))),
+                    i < reached ? () -> runFleetLaunch(region, launch, capacityType, clientToken, true) : null);
+        }
+    }
+
     private List<FleetLaunch> parseFleetLaunches(MultivaluedMap<String, String> p, String region) {
         List<FleetLaunch> launches = new ArrayList<>();
         List<Tag> fleetInstanceTags = parseTagsForResource(p, "instance");
@@ -1489,7 +1503,8 @@ public class Ec2QueryHandler {
                 new ArrayList<>(tags),
                 override.blockDeviceMappings().isEmpty() ? template.getBlockDeviceMappings()
                         : Ec2LaunchTemplateInputs.launchMappings(template, override.blockDeviceMappings()),
-                taken.getCapacityReservationSpecification());
+                taken.getCapacityReservationSpecification(),
+                config, taken, override.blockDeviceMappings());
     }
 
     /**
@@ -1518,7 +1533,9 @@ public class Ec2QueryHandler {
                                LaunchTemplateData.MetadataOptions metadataOptions,
                                List<String> securityGroupIds, List<Tag> instanceTags,
                                List<LaunchTemplateData.BlockDeviceMapping> blockDeviceMappings,
-                               LaunchTemplateData.CapacityReservationSpecification capacityReservationSpecification) {}
+                               LaunchTemplateData.CapacityReservationSpecification capacityReservationSpecification,
+                               Ec2LaunchTemplateInputs.FleetConfig config, LaunchTemplateData taken,
+                               List<LaunchTemplateData.BlockDeviceMapping> definedMappings) {}
 
     private record FleetLaunchKey(String launchTemplateId, String launchTemplateName, String launchTemplateVersion,
                                   String instanceType, String imageId, String subnetId, String availabilityZone) {
@@ -7707,7 +7724,6 @@ public class Ec2QueryHandler {
     }
 
     private Response handleCreateVolume(MultivaluedMap<String, String> p, String region) {
-        // Read as its authorization reads them (Ec2StoredResourceArns#made), so IAM checks the volume made here.
         Ec2CreateVolumeInputs inputs = Ec2CreateVolumeInputs.from(p);
         String volumeType = inputs.volumeType();
         int size = inputs.size();
@@ -7726,7 +7742,9 @@ public class Ec2QueryHandler {
                     iops, throughput));
         }
         // Answered once the parameters and tags are read, everything a real create checks, so a
-        // dry run stores no volume and creates no backing file.
+        // dry run stores no volume and creates no backing file. An authorization serving it so is told the volume
+        // first.
+        service.tellCreatedVolume(region, inputs);
         checkDryRun(p);
 
         Volume vol = service.createVolume(region, inputs.availabilityZone(), volumeType, size,

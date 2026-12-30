@@ -685,6 +685,14 @@ final class RequestResourceMembers {
      * and one read {@code requestFirst} holds the value the request itself gives where it gives one
      * ({@code rds:DatabaseClass}, the class a ModifyDBInstance asks for).
      */
+    /**
+     * What a service's record of a resource type is ({@code recordShapes}): the botocore shape the type names, which
+     * a record a handler reports it makes or uses is of where its class bears that name, and the member holding the
+     * resource's id, by which one it uses is named.
+     */
+    record RecordShape(String shape, String id) {
+    }
+
     record ResourceKey(String member, String alias, String arn, Map<String, String> fill,
                        boolean identityPoliciesOnly, Set<String> partitions, String unset, boolean requestFirst) {
 
@@ -975,6 +983,7 @@ final class RequestResourceMembers {
                  Map<String, Map<String, List<String>>> resourceTagKeys,
                  Map<String, Map<String, List<String>>> identityPolicyTagKeys,
                  Map<String, Map<String, Map<String, ResourceKey>>> resourceKeys,
+                 Map<String, Map<String, RecordShape>> recordShapes, Set<String> dryRuns,
                  Map<String, Map<String, MadeResourceKey>> madeResourceKeys,
                  Set<String> namespaces, Set<String> notCovered, Set<String> otherNamespaces,
                  Map<String, List<Forwarded>> forwarded, Map<String, Map<String, List<StatementRequest>>> statements,
@@ -1564,6 +1573,7 @@ final class RequestResourceMembers {
                 Map.copyOf(targets), Map.copyOf(ec2Query), Map.copyOf(queryLists), Map.copyOf(located),
                 Map.copyOf(formats),
                 Map.copyOf(resourceTagKeys), identityPolicyTagKeys(document, resourceTagKeys), resourceKeys,
+                recordShapes(document, resourceKeys), names(document.path("dryRuns")),
                 madeResourceKeys(document, resourceKeys, entries),
                 namespaces,
                 keys(document.path("notCovered")),
@@ -2387,6 +2397,35 @@ final class RequestResourceMembers {
                             requestFirst.asBoolean(false)));
                 });
                 types.put(type.getKey(), Map.copyOf(keys));
+            });
+            result.put(namespace.getKey(), Map.copyOf(types));
+        });
+        return Map.copyOf(result);
+    }
+
+    /**
+     * The table's {@code recordShapes}: for each type, the shape of its record and the member holding its id, refused
+     * for a type the table reads no keys of, or an id member none of its keys reads as a plain member.
+     */
+    private static Map<String, Map<String, RecordShape>> recordShapes(
+            JsonNode document, Map<String, Map<String, Map<String, ResourceKey>>> resourceKeys) {
+        JsonNode section = document.path("recordShapes");
+        if (!section.isMissingNode() && !section.isObject()) {
+            throw new IllegalStateException(RESOURCE_NAME + " has malformed record shapes");
+        }
+        Map<String, Map<String, RecordShape>> result = new LinkedHashMap<>();
+        section.properties().forEach(namespace -> {
+            Map<String, RecordShape> types = new LinkedHashMap<>();
+            namespace.getValue().properties().forEach(type -> {
+                String shape = JsonNodes.asText(type.getValue().path("shape"), "");
+                String id = JsonNodes.asText(type.getValue().path("id"), "");
+                Map<String, ResourceKey> keys = resourceKeys.getOrDefault(namespace.getKey(), Map.of())
+                        .getOrDefault(type.getKey(), Map.of());
+                if (shape.isEmpty() || keys.values().stream().noneMatch(key -> id.equals(key.member())
+                        && key.arn() == null && key.fill().isEmpty())) {
+                    throw new IllegalStateException(RESOURCE_NAME + " has malformed record shapes");
+                }
+                types.put(type.getKey(), new RecordShape(shape, id));
             });
             result.put(namespace.getKey(), Map.copyOf(types));
         });
